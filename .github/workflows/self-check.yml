@@ -16,8 +16,5 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  baseline:
-    uses: ./.github/workflows/security-baseline.yml
-    with:
-      run_trivy: true
-      run_gitleaks: true
+  security:
+    uses: ./.github/workflows/security-scan.yml

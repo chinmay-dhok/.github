@@ -1,0 +1,158 @@
+name: Security Scan
+
+on:
+  workflow_call:
+    inputs:
+      trivy_skip_dirs:
+        description: "Comma-separated directories for Trivy to skip"
+        type: string
+        default: ".git"
+      trivy_severity:
+        description: "Comma-separated Trivy severities to fail on"
+        type: string
+        default: "CRITICAL,HIGH"
+      semgrep_exclude:
+        description: "Directory pattern for Semgrep to exclude"
+        type: string
+        default: "archived"
+
+env:
+  DO_NOT_TRACK: "1"
+  TRIVY_DISABLE_TELEMETRY: "true"
+  TRIVY_SKIP_VERSION_CHECK: "true"
+  SEMGREP_SEND_METRICS: "off"
+  SEMGREP_METRICS: "0"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  GITLEAKS_ENABLE_COMMENTS: "false"
+  WRANGLER_SEND_METRICS: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  semgrep-sast:
+    name: Semgrep SAST (OWASP & CodeSec)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Semgrep OSS (telemetry disabled)
+        run: pip install --no-cache-dir --quiet semgrep
+
+      - name: Run Semgrep SAST scan (metrics off)
+        run: |
+          semgrep scan \
+            --metrics=off \
+            --severity ERROR \
+            --error \
+            --config p/owasp-top-ten \
+            --config p/javascript \
+            --config p/python \
+            --exclude .git \
+            --exclude "${{ inputs.semgrep_exclude }}" \
+            .
+
+  trivy-scan:
+    name: Trivy Security Scan (Vuln, Secret, Misconfig)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run Trivy filesystem scanner (telemetry disabled)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_DISABLE_TELEMETRY: "true"
+          TRIVY_SKIP_VERSION_CHECK: "true"
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: ${{ inputs.trivy_severity }}
+          ignore-unfixed: true
+          skip-dirs: ${{ inputs.trivy_skip_dirs }}
+          format: table
+          exit-code: "1"
+
+  gitleaks:
+    name: Gitleaks Secret History Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks (no external telemetry or PR comments)
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+
+  workflow-audit:
+    name: Workflow SHA-Pin & Permissions Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Audit workflow files for SHA pinning & least-privilege permissions
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          wf_dir = pathlib.Path(".github/workflows")
+          if not wf_dir.is_dir():
+              print("OK: No .github/workflows directory found.")
+              sys.exit(0)
+
+          files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
+          sha_re = re.compile(r"^[0-9a-f]{40}$")
+          uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"\s#]+)")
+          errors = []
+
+          for f in files:
+              txt = f.read_text(encoding="utf-8", errors="replace")
+              if not re.search(r"^\s*permissions\s*:", txt, re.M):
+                  errors.append(f"{f}: missing explicit 'permissions:' block")
+              if re.search(r"^\s*permissions\s*:\s*write-all\b", txt, re.M):
+                  errors.append(f"{f}: forbidden 'permissions: write-all'")
+              for lineno, line in enumerate(txt.splitlines(), 1):
+                  m = uses_re.match(line)
+                  if not m:
+                      continue
+                  target = m.group(1)
+                  if target.startswith("./"):
+                      continue
+                  if target.startswith("chinmay-dhok/.github/.github/workflows/"):
+                      continue
+                  if "@" not in target:
+                      errors.append(f"{f}:{lineno}: uses '{target}' missing @ref")
+                      continue
+                  _, ref = target.rsplit("@", 1)
+                  if not sha_re.match(ref):
+                      errors.append(f"{f}:{lineno}: third-party action '{target}' not pinned to 40-char SHA")
+
+          if errors:
+              sys.exit("\n".join(errors))
+          print(f"OK: {len(files)} workflow file(s) passed SHA-pin & permissions audit.")
+          PY
