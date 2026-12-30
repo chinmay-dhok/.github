@@ -44,4 +44,5 @@ jobs:
       - name: Run E2E smoke script
         env:
           PLAYWRIGHT_MODULE: /tmp/pw/node_modules/playwright
-        run: node "${{ inputs.smoke_script }}"
+          SMOKE_SCRIPT: ${{ inputs.smoke_script }}
+        run: node "$SMOKE_SCRIPT"

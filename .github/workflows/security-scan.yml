@@ -49,6 +49,8 @@ jobs:
         run: pip install --no-cache-dir --quiet semgrep
 
       - name: Run Semgrep SAST scan (metrics off)
+        env:
+          SEMGREP_EXCLUDE: ${{ inputs.semgrep_exclude }}
         run: |
           semgrep scan \
             --metrics=off \
@@ -58,7 +60,7 @@ jobs:
             --config p/javascript \
             --config p/python \
             --exclude .git \
-            --exclude "${{ inputs.semgrep_exclude }}" \
+            --exclude "$SEMGREP_EXCLUDE" \
             .
 
   trivy-scan:
