@@ -1,0 +1,204 @@
+name: Security Baseline
+
+on:
+  workflow_call:
+    inputs:
+      run_trivy:
+        description: "Run Trivy filesystem scan (vuln, secret, misconfig)"
+        type: boolean
+        default: true
+      trivy_skip_dirs:
+        description: "Comma-separated directories for Trivy to skip"
+        type: string
+        default: ".git"
+      trivy_severity:
+        description: "Comma-separated Trivy severities to fail on"
+        type: string
+        default: "CRITICAL,HIGH"
+      run_gitleaks:
+        description: "Run Gitleaks secret history scan"
+        type: boolean
+        default: true
+      run_web_hygiene:
+        description: "Run JS syntax, strict CSP HTML & CSS hygiene checks"
+        type: boolean
+        default: false
+      check_inline_style:
+        description: "Fail web hygiene check on inline HTML style= attributes"
+        type: boolean
+        default: true
+      check_innerhtml:
+        description: "Fail web hygiene check on .innerHTML assignments"
+        type: boolean
+        default: false
+      check_css_transition_all:
+        description: "Fail web hygiene check on CSS transition: all rules"
+        type: boolean
+        default: true
+      run_playwright_smoke:
+        description: "Run Playwright Chromium E2E smoke script"
+        type: boolean
+        default: false
+      smoke_script:
+        description: "Relative path to Playwright smoke test script"
+        type: string
+        default: "tests/e2e/smoke.mjs"
+
+env:
+  DO_NOT_TRACK: "1"
+  TRIVY_DISABLE_TELEMETRY: "true"
+  TRIVY_SKIP_VERSION_CHECK: "true"
+  GITLEAKS_ENABLE_COMMENTS: "false"
+  NPM_CONFIG_FUND: "false"
+  NPM_CONFIG_AUDIT: "false"
+  NPM_CONFIG_UPDATE_NOTIFIER: "false"
+  WRANGLER_SEND_METRICS: "false"
+  PLAYWRIGHT_SKIP_BROWSER_GC: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  trivy-scan:
+    name: Trivy Security Scan (Vuln, Secret, Misconfig)
+    if: ${{ inputs.run_trivy }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run Trivy filesystem scanner (telemetry disabled)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_DISABLE_TELEMETRY: "true"
+          TRIVY_SKIP_VERSION_CHECK: "true"
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: ${{ inputs.trivy_severity }}
+          ignore-unfixed: true
+          skip-dirs: ${{ inputs.trivy_skip_dirs }}
+          format: table
+          exit-code: "1"
+
+  gitleaks:
+    name: Gitleaks Secret History Scan
+    if: ${{ inputs.run_gitleaks }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks (no external telemetry or PR comments)
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+
+  web-hygiene:
+    name: Web JS Syntax & Strict CSP Hygiene
+    if: ${{ inputs.run_web_hygiene }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Check JS syntax
+        run: |
+          find . -type f \( -name "*.js" -o -name "*.mjs" \) \
+            -not -path "./.git/*" \
+            -not -path "./node_modules/*" \
+            -not -path "./archived/*" \
+            -print0 | xargs -0 -r -n1 node --check
+
+      - name: Check strict CSP HTML, innerHTML & CSS hygiene
+        env:
+          CHECK_INLINE_STYLE: ${{ inputs.check_inline_style }}
+          CHECK_INNERHTML: ${{ inputs.check_innerhtml }}
+          CHECK_CSS_TRANSITION_ALL: ${{ inputs.check_css_transition_all }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys
+
+          skip_dirs = {".git", "node_modules", "archived"}
+          check_style = os.environ.get("CHECK_INLINE_STYLE", "true").lower() == "true"
+          check_inner = os.environ.get("CHECK_INNERHTML", "false").lower() == "true"
+          check_trans = os.environ.get("CHECK_CSS_TRANSITION_ALL", "true").lower() == "true"
+          errors = []
+
+          for p in sorted(pathlib.Path(".").rglob("*")):
+              if not p.is_file() or any(part in skip_dirs for part in p.parts):
+                  continue
+              suf = p.suffix.lower()
+              if suf == ".html":
+                  txt = p.read_text(encoding="utf-8", errors="replace")
+                  for m in re.finditer(r"<script\b(?![^>]*\bsrc=)(?![^>]*type=[\"']application/ld\+json[\"'])[^>]*>", txt, re.I):
+                      errors.append(f"{p}: inline <script> tag found")
+                  for m in re.finditer(r"<[^>]+?\s(on[a-z]+)\s*=", txt, re.I):
+                      errors.append(f"{p}: inline event handler '{m.group(1)}' found")
+                  if check_style and re.search(r"<[^>]+?\sstyle\s*=", txt, re.I):
+                      errors.append(f"{p}: inline style= attribute found")
+                  for m in re.finditer(r"<img\b[^>]*\bsrc=[\"'](https?://[^\"']+)[\"']", txt, re.I):
+                      errors.append(f"{p}: external <img> CDN forbidden: {m.group(1)}")
+                  for m in re.finditer(r"<a\b[^>]*target=[\"']_blank[\"'][^>]*>", txt, re.I):
+                      if "noopener" not in m.group(0).lower():
+                          errors.append(f"{p}: target=_blank missing rel=noopener")
+              elif check_inner and suf in {".js", ".mjs"}:
+                  txt = p.read_text(encoding="utf-8", errors="replace")
+                  if re.search(r"\.innerHTML\s*=", txt):
+                      errors.append(f"{p}: .innerHTML assignment forbidden")
+              elif check_trans and suf == ".css":
+                  txt = re.sub(r"/\*.*?\*/", "", p.read_text(encoding="utf-8", errors="replace"), flags=re.S)
+                  if re.search(r"transition\s*:\s*all\b", txt, re.I):
+                      errors.append(f"{p}: transition: all forbidden")
+
+          if errors:
+              sys.exit("\n".join(errors))
+          print("OK: Web hygiene & strict CSP checks passed.")
+          PY
+
+  playwright-smoke:
+    name: Playwright E2E Smoke
+    if: ${{ inputs.run_playwright_smoke }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Install Playwright Chromium (telemetry disabled)
+        run: |
+          mkdir -p /tmp/pw && cd /tmp/pw
+          npm init -y >/dev/null 2>&1
+          npm install --no-audit --no-fund playwright
+          npx playwright install --with-deps chromium
+
+      - name: Run E2E smoke script
+        env:
+          PLAYWRIGHT_MODULE: /tmp/pw/node_modules/playwright
+        run: node "${{ inputs.smoke_script }}"
